@@ -1,6 +1,7 @@
 package app.blitzermorph.extension;
 
 import android.content.Context;
+import android.content.Intent;
 import android.location.Location;
 import android.util.Log;
 
@@ -17,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,8 +27,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-
-import java.util.Locale;
 
 /**
  * BlitzerMorph extension.
@@ -39,6 +39,9 @@ public final class BlitzerInjector {
     private static final String TYPES = "0,1,2,3,4,5,6"; // Mobile speed traps only
     private static final String PREFS_NAME = "blitzermorph_prefs";
     private static final String KEY_ENABLED = "blitzer_de_cameras";
+    private static final String KEY_DEBUG = "blitzer_de_debug";
+    private static final String KEY_FORCE_FETCH = "blitzer_de_force_fetch";
+    private static final String KEY_STATUS = "blitzer_de_status";
     private static final double BOX_PADDING_DEG = 0.675; // ~75 km around the user
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L; // 5 min
     private static final double MIN_MOVE_KM = 0.6; // 600m hysteresis
@@ -48,6 +51,8 @@ public final class BlitzerInjector {
     private static final ConcurrentMap<Long, List<AtudoCamera>> FRESH = new ConcurrentHashMap<>();
     private static final ConcurrentMap<Long, Long> FETCHED_AT = new ConcurrentHashMap<>();
     private static final double[] LAST_FETCH_POS = {Double.NaN, Double.NaN};
+    private static volatile long LAST_FETCH_TIME = 0;
+    private static volatile int LAST_CAMERA_COUNT = 0;
 
     private static final ScheduledExecutorService SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "blitzermorph");
@@ -56,13 +61,29 @@ public final class BlitzerInjector {
     });
 
     private static volatile boolean ENABLED = true;
-    private static volatile String LAST_STATUS = "idle";
+    private static volatile boolean DEBUG_ENABLED = false;
+    private static volatile Context APP_CONTEXT = null;
 
     // Called from the patch during SpeedCameras.refresh()
     public static void initialize(Context context) {
         try {
+            APP_CONTEXT = context.getApplicationContext();
             android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             ENABLED = prefs.getBoolean(KEY_ENABLED, true);
+            DEBUG_ENABLED = prefs.getBoolean(KEY_DEBUG, false);
+            
+            // Register preference change listener for debug/force fetch
+            prefs.registerOnSharedPreferenceChangeListener((sharedPrefs, key) -> {
+                if (KEY_DEBUG.equals(key)) {
+                    DEBUG_ENABLED = sharedPrefs.getBoolean(KEY_DEBUG, false);
+                    if (DEBUG_ENABLED) showDebugOverlay(); else hideDebugOverlay();
+                } else if (KEY_FORCE_FETCH.equals(key)) {
+                    // Force fetch triggered via preference click
+                    fetchNow(LAST_FETCH_POS[0], LAST_FETCH_POS[1], null);
+                }
+            });
+            
+            updateStatus("Initialized");
         } catch (Throwable t) { Log.w(TAG, "initialize", t); }
     }
     public static boolean isEnabled() { return ENABLED; }
@@ -114,7 +135,10 @@ public final class BlitzerInjector {
         double lngMin = lng - BOX_PADDING_DEG; double lngMax = lng + BOX_PADDING_DEG;
         
         List<AtudoCamera> cams = fetchAtudo(latMin, lngMin, latMax, lngMax);
-        if (cams == null) return;
+        if (cams == null) {
+            updateStatus("Fetch failed");
+            return;
+        }
 
         for (AtudoCamera cam : cams) {
             long tile = tile(cam.lat, cam.lng);
@@ -126,8 +150,40 @@ public final class BlitzerInjector {
             }
         }
         
+        LAST_FETCH_TIME = System.currentTimeMillis();
+        LAST_CAMERA_COUNT = cams.size();
+        updateStatus("Fetched " + cams.size() + " cameras");
+        
         Log.i(TAG, "Injecting " + cams.size() + " Blitzer.de cameras into the map");
         notifyAppOfNewData();
+    }
+
+    private static void updateStatus(String msg) {
+        if (APP_CONTEXT != null) {
+            try {
+                android.content.SharedPreferences prefs = APP_CONTEXT.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String timeStr = LAST_FETCH_TIME > 0 ? 
+                    java.text.DateFormat.getTimeInstance().format(new java.util.Date(LAST_FETCH_TIME)) : "never";
+                String status = msg + " | Last: " + timeStr + " | Count: " + LAST_CAMERA_COUNT;
+                prefs.edit().putString(KEY_STATUS, status).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void showDebugOverlay() {
+        try {
+            Class<?> cls = Class.forName("org.ungoogled.ui.MapsActivity");
+            Method m = cls.getMethod("showBlitzermorphDebug");
+            m.invoke(null);
+        } catch (Throwable t) { Log.w(TAG, "showDebugOverlay", t); }
+    }
+
+    private static void hideDebugOverlay() {
+        try {
+            Class<?> cls = Class.forName("org.ungoogled.ui.MapsActivity");
+            Method m = cls.getMethod("hideBlitzermorphDebug");
+            m.invoke(null);
+        } catch (Throwable t) { Log.w(TAG, "hideDebugOverlay", t); }
     }
 
     private static void notifyAppOfNewData() {
